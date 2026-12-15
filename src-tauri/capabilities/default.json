@@ -1,0 +1,17 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Grants ForkCraft live origin access to local workspace, engine auto-detection, and updater commands.",
+  "windows": ["main"],
+  "remote": {
+    "urls": [
+      "https://forkcraft.julesphamilton.com/*",
+      "https://forkcraft.julesphamilton.com",
+      "http://127.0.0.1:4173/*"
+    ]
+  },
+  "permissions": [
+    "core:default",
+    "updater:default"
+  ]
+}

@@ -1,0 +1,20 @@
+[package]
+name = "forkcraft-desktop"
+version = "0.1.0"
+description = "ForkCraft Desktop — Auto-synced local workspace, engine detection & GitHub Releases auto-updates"
+authors = ["ForkCraft"]
+edition = "2021"
+
+[lib]
+name = "forkcraft_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-updater = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "5"
