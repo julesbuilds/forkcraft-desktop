@@ -1,6 +1,6 @@
 [package]
 name = "forkcraft-desktop"
-version = "0.1.2"
+version = "0.1.3"
 description = "ForkCraft — Auto-synced local workspace, engine detection & 1-click GitHub Releases auto-updates"
 authors = ["ForkCraft"]
 edition = "2021"

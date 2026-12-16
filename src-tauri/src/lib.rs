@@ -13,6 +13,20 @@ pub struct DetectedEngine {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SystemSpecs {
+    pub device_id: String,
+    pub device_name: String,
+    pub os: String,
+    pub model: String,
+    pub cpu: String,
+    pub gpu: String,
+    pub ram_gb: u64,
+    pub disk_free_gb: u64,
+    pub disk_total_gb: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UpdateStatus {
     pub update_available: bool,
     pub update_version: String,
@@ -274,6 +288,141 @@ fn get_app_version(app: tauri::AppHandle) -> String {
     app.package_info().version.to_string()
 }
 
+/// Auto-detects this computer's name, OS, model, CPU, GPU, RAM, and free/total disk space.
+#[tauri::command]
+fn get_system_specs() -> SystemSpecs {
+    let os_label = if cfg!(target_os = "macos") {
+        "macOS"
+    } else if cfg!(target_os = "windows") {
+        "Windows"
+    } else {
+        "Linux"
+    }
+    .to_string();
+
+    let mut device_name = run_version_cmd("hostname", &[]).unwrap_or_else(|| "My Computer".to_string());
+    let mut model = String::new();
+    let mut cpu = String::new();
+    let mut gpu = String::new();
+    let mut ram_gb: u64 = 0;
+    let mut disk_free_gb: u64 = 0;
+    let mut disk_total_gb: u64 = 0;
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(n) = run_version_cmd("scutil", &["--get", "ComputerName"]) {
+            if !n.is_empty() {
+                device_name = n;
+            }
+        }
+        model = run_version_cmd("sysctl", &["-n", "hw.model"]).unwrap_or_default();
+        cpu = run_version_cmd("sysctl", &["-n", "machdep.cpu.brand_string"]).unwrap_or_default();
+        if let Some(mem) = run_version_cmd("sysctl", &["-n", "hw.memsize"]) {
+            if let Ok(bytes) = mem.trim().parse::<u64>() {
+                ram_gb = (bytes + (1 << 29)) / (1 << 30);
+            }
+        }
+        if let Some(sp) = run_version_cmd("system_profiler", &["SPDisplaysDataType"]) {
+            for line in sp.lines() {
+                let t = line.trim();
+                if let Some(val) = t.strip_prefix("Chipset Model:") {
+                    gpu = val.trim().to_string();
+                    break;
+                }
+            }
+        }
+        if let Some(df) = run_version_cmd("df", &["-k", "/"]) {
+            if let Some(line) = df.lines().nth(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 4 {
+                    if let Ok(tot_kb) = cols[1].parse::<u64>() {
+                        disk_total_gb = tot_kb / (1024 * 1024);
+                    }
+                    if let Ok(avail_kb) = cols[3].parse::<u64>() {
+                        disk_free_gb = avail_kb / (1024 * 1024);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(out) = run_version_cmd(
+            "powershell",
+            &[
+                "-NoProfile",
+                "-Command",
+                "$cs=Get-CimInstance Win32_ComputerSystem; $cpu=(Get-CimInstance Win32_Processor | Select-Object -First 1).Name; $gpu=(Get-CimInstance Win32_VideoController | Select-Object -First 1).Name; $d=Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='C:'\"; Write-Output \"$($cs.Model)|$cpu|$gpu|$([math]::Round($cs.TotalPhysicalMemory/1GB))|$([math]::Round($d.FreeSpace/1GB))|$([math]::Round($d.Size/1GB))\"",
+            ],
+        ) {
+            let parts: Vec<&str> = out.trim().split('|').collect();
+            if parts.len() >= 6 {
+                model = parts[0].trim().to_string();
+                cpu = parts[1].trim().to_string();
+                gpu = parts[2].trim().to_string();
+                ram_gb = parts[3].trim().parse().unwrap_or(0);
+                disk_free_gb = parts[4].trim().parse().unwrap_or(0);
+                disk_total_gb = parts[5].trim().parse().unwrap_or(0);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(cpuinfo) = fs::read_to_string("/proc/cpuinfo") {
+            for line in cpuinfo.lines() {
+                if let Some(v) = line.strip_prefix("model name") {
+                    if let Some((_, val)) = v.split_once(':') {
+                        cpu = val.trim().to_string();
+                        break;
+                    }
+                }
+            }
+        }
+        if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
+            for line in meminfo.lines() {
+                if let Some(v) = line.strip_prefix("MemTotal:") {
+                    let kb: u64 = v.split_whitespace().next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                    ram_gb = (kb + 524288) / (1024 * 1024);
+                    break;
+                }
+            }
+        }
+        if let Some(df) = run_version_cmd("df", &["-k", "/"]) {
+            if let Some(line) = df.lines().nth(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 4 {
+                    disk_total_gb = cols[1].parse::<u64>().unwrap_or(0) / (1024 * 1024);
+                    disk_free_gb = cols[3].parse::<u64>().unwrap_or(0) / (1024 * 1024);
+                }
+            }
+        }
+    }
+
+    let device_id = format!(
+        "{}-{}",
+        os_label.to_lowercase(),
+        device_name
+            .to_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect::<String>()
+    );
+
+    SystemSpecs {
+        device_id,
+        device_name,
+        os: os_label,
+        model,
+        cpu,
+        gpu,
+        ram_gb,
+        disk_free_gb,
+        disk_total_gb,
+    }
+}
+
 /// Checks GitHub Releases for a newer version of ForkCraft.
 #[tauri::command]
 fn check_for_update(app: tauri::AppHandle) -> Result<UpdateStatus, String> {
@@ -406,6 +555,7 @@ pub fn run() {
             open_workspace_folder,
             sync_user_context,
             detect_installed_engines,
+            get_system_specs,
             get_app_version,
             check_for_update,
             install_update
