@@ -1,8 +1,8 @@
 {
   "name": "forkcraft-desktop",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
-  "description": "ForkCraft Desktop — Lightweight Tauri companion app for auto-synced local folders, engine version auto-detection, and GitHub Releases auto-updates.",
+  "description": "ForkCraft — Lightweight native desktop app for auto-synced local folders, engine version auto-detection, and 1-click GitHub Releases auto-updates.",
   "scripts": {
     "tauri": "tauri"
   },

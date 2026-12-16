@@ -2,7 +2,6 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
-use tauri_plugin_updater::UpdaterExt;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,26 +42,53 @@ fn run_version_cmd(bin: &str, args: &[&str]) -> Option<String> {
     let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if text.is_empty() {
         let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        if err.is_empty() {
-            None
-        } else {
-            Some(err)
-        }
+        if err.is_empty() { None } else { Some(err) }
     } else {
         Some(text)
     }
 }
 
 fn extract_semver(raw: &str) -> String {
-    let mut best = String::new();
     for token in raw.split(|c: char| !c.is_ascii_digit() && c != '.') {
         let trimmed = token.trim_matches('.');
-        if trimmed.contains('.') && trimmed.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
-            best = trimmed.to_string();
-            break;
+        if trimmed.contains('.')
+            && trimmed
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_digit())
+                .unwrap_or(false)
+        {
+            return trimmed.to_string();
         }
     }
-    best
+    String::new()
+}
+
+fn parse_ver_tuple(v: &str) -> (u32, u32, u32) {
+    let clean = v.trim().trim_start_matches('v');
+    let mut parts = clean.split('.');
+    let major = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    (major, minor, patch)
+}
+
+fn fetch_latest_release() -> Result<serde_json::Value, String> {
+    let out = Command::new("curl")
+        .args([
+            "-fsSL",
+            "-H",
+            "User-Agent: ForkCraft-Desktop/1.0",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "https://api.github.com/repos/julesbuilds/forkcraft-desktop/releases/latest",
+        ])
+        .output()
+        .map_err(|e| format!("curl failed: {}", e))?;
+    if !out.status.success() {
+        return Err("Could not reach GitHub Releases".to_string());
+    }
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("Invalid release JSON: {}", e))
 }
 
 /// Automatically creates ~/Games/ForkCraft and ~/Games/ForkCraft/games on first launch.
@@ -151,7 +177,7 @@ fn detect_installed_engines() -> Vec<DetectedEngine> {
         }
     }
 
-    // 3. Unreal Engine (scan Epic Games install folder for UE_5.x)
+    // 3. Unreal Engine
     let ue_roots = [
         PathBuf::from("/Users/Shared/Epic Games"),
         PathBuf::from("C:\\Program Files\\Epic Games"),
@@ -172,7 +198,7 @@ fn detect_installed_engines() -> Vec<DetectedEngine> {
         }
     }
 
-    // 4. Unity (scan Unity Hub Editor directory)
+    // 4. Unity
     let unity_roots = [
         PathBuf::from("/Applications/Unity/Hub/Editor"),
         PathBuf::from("C:\\Program Files\\Unity\\Hub\\Editor"),
@@ -181,7 +207,12 @@ fn detect_installed_engines() -> Vec<DetectedEngine> {
         if let Ok(entries) = fs::read_dir(&root) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if name.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                if name
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_digit())
+                    .unwrap_or(false)
+                {
                     found.push(DetectedEngine {
                         id: "unity".to_string(),
                         version: name,
@@ -243,43 +274,129 @@ fn get_app_version(app: tauri::AppHandle) -> String {
     app.package_info().version.to_string()
 }
 
-/// Checks GitHub Releases latest.json for a newer signed version of ForkCraft Desktop.
+/// Checks GitHub Releases for a newer version of ForkCraft.
 #[tauri::command]
-async fn check_for_update(app: tauri::AppHandle) -> Result<UpdateStatus, String> {
-    let updater = app.updater().map_err(|e| e.to_string())?;
-    match updater.check().await {
-        Ok(Some(update)) => Ok(UpdateStatus {
-            update_available: true,
-            update_version: update.version,
-            notes: update.body.unwrap_or_default(),
-        }),
-        Ok(None) => Ok(UpdateStatus {
-            update_available: false,
-            update_version: String::new(),
-            notes: String::new(),
-        }),
-        Err(e) => Err(e.to_string()),
-    }
+fn check_for_update(app: tauri::AppHandle) -> Result<UpdateStatus, String> {
+    let current = app.package_info().version.to_string();
+    let rel = fetch_latest_release()?;
+    let tag = rel
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim_start_matches('v')
+        .to_string();
+    let notes = rel
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let is_newer = parse_ver_tuple(&tag) > parse_ver_tuple(&current);
+    Ok(UpdateStatus {
+        update_available: is_newer,
+        update_version: if is_newer { tag } else { String::new() },
+        notes,
+    })
 }
 
-/// Downloads and installs the latest signed GitHub Release, then restarts ForkCraft Desktop.
+/// Downloads and installs the latest GitHub Release in-place and relaunches ForkCraft.
 #[tauri::command]
-async fn install_update(app: tauri::AppHandle) -> Result<(), String> {
-    let updater = app.updater().map_err(|e| e.to_string())?;
-    if let Some(update) = updater.check().await.map_err(|e| e.to_string())? {
-        update
-            .download_and_install(|_, _| {}, || {})
-            .await
-            .map_err(|e| e.to_string())?;
-        app.restart();
+fn install_update(app: tauri::AppHandle) -> Result<(), String> {
+    let rel = fetch_latest_release()?;
+    let assets = rel
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "No release assets found".to_string())?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let tar_url = assets
+            .iter()
+            .filter_map(|a| {
+                let name = a.get("name")?.as_str()?;
+                let url = a.get("browser_download_url")?.as_str()?;
+                if name.ends_with(".app.tar.gz") {
+                    Some(url.to_string())
+                } else {
+                    None
+                }
+            })
+            .next();
+
+        if let Some(url) = tar_url {
+            // Locate current .app bundle (or default to /Applications/ForkCraft.app)
+            let mut app_bundle = PathBuf::from("/Applications/ForkCraft.app");
+            if let Ok(exe) = std::env::current_exe() {
+                for ancestor in exe.ancestors() {
+                    if ancestor.extension().and_then(|s| s.to_str()) == Some("app") {
+                        app_bundle = ancestor.to_path_buf();
+                        break;
+                    }
+                }
+            }
+            let target = app_bundle.to_string_lossy().to_string();
+            let script = format!(
+                "sleep 1 && rm -rf /tmp/forkcraft-upd && mkdir -p /tmp/forkcraft-upd && \
+                 curl -fsSL '{url}' -o /tmp/forkcraft-upd/app.tar.gz && \
+                 tar -xzf /tmp/forkcraft-upd/app.tar.gz -C /tmp/forkcraft-upd && \
+                 NEW_APP=$(find /tmp/forkcraft-upd -maxdepth 2 -name '*.app' | head -n 1) && \
+                 if [ -n \"$NEW_APP\" ]; then rm -rf '{target}' && mv \"$NEW_APP\" '{target}' && open -n '{target}'; fi"
+            );
+            Command::new("/bin/sh")
+                .args(["-c", &script])
+                .spawn()
+                .map_err(|e| format!("Failed to start updater: {}", e))?;
+            app.exit(0);
+            return Ok(());
+        }
+        // Fallback: open the latest .dmg directly
+        let _ = Command::new("open")
+            .arg("https://forkcraft.julesphamilton.com/api/desktop/download/mac")
+            .spawn();
+        return Ok(());
     }
-    Ok(())
+
+    #[cfg(target_os = "windows")]
+    {
+        let exe_url = assets
+            .iter()
+            .filter_map(|a| {
+                let name = a.get("name")?.as_str()?;
+                let url = a.get("browser_download_url")?.as_str()?;
+                if name.ends_with(".exe") {
+                    Some(url.to_string())
+                } else {
+                    None
+                }
+            })
+            .next()
+            .ok_or_else(|| "No Windows .exe found in latest release".to_string())?;
+        let tmp = std::env::temp_dir().join("ForkCraft-setup.exe");
+        let tmp_str = tmp.to_string_lossy().to_string();
+        let status = Command::new("curl")
+            .args(["-fsSL", &exe_url, "-o", &tmp_str])
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err("Failed to download Windows update".to_string());
+        }
+        Command::new(&tmp).spawn().map_err(|e| e.to_string())?;
+        app.exit(0);
+        return Ok(());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("xdg-open")
+            .arg("https://forkcraft.julesphamilton.com/api/desktop/download/linux")
+            .spawn();
+        let _ = app;
+        return Ok(());
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|_app| {
             let _ = ensure_workspace_folder();
             Ok(())
@@ -294,5 +411,5 @@ pub fn run() {
             install_update
         ])
         .run(tauri::generate_context!())
-        .expect("error while running ForkCraft Desktop");
+        .expect("error while running ForkCraft");
 }
