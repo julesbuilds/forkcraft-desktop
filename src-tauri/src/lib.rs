@@ -29,6 +29,15 @@ pub struct LinkedProjectFolder {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TailscaleInfo {
+    pub installed: bool,
+    pub connected: bool,
+    pub ip: String,
+    pub dns_name: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SystemSpecs {
     pub device_id: String,
     pub device_name: String,
@@ -628,6 +637,52 @@ fn detect_installed_engines() -> Vec<DetectedEngine> {
     found
 }
 
+/// Auto-detects Tailscale IPv4 (100.x.y.z) and MagicDNS hostname on macOS, Windows, and Linux.
+#[tauri::command]
+fn detect_tailscale() -> TailscaleInfo {
+    let candidates = [
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        "/usr/local/bin/tailscale",
+        "/opt/homebrew/bin/tailscale",
+        "C:\\Program Files\\Tailscale\\tailscale.exe",
+        "tailscale",
+    ];
+    let mut installed = false;
+    let mut ip = String::new();
+    let mut dns_name = String::new();
+
+    for bin in candidates {
+        if let Some(out) = run_version_cmd(bin, &["ip", "-4"]) {
+            installed = true;
+            let first = out.lines().next().unwrap_or("").trim().to_string();
+            if first.starts_with("100.") {
+                ip = first;
+            }
+            if let Some(st_out) = run_version_cmd(bin, &["status", "--json"]) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&st_out) {
+                    if let Some(dns) = val
+                        .get("Self")
+                        .and_then(|s| s.get("DNSName"))
+                        .and_then(|d| d.as_str())
+                    {
+                        dns_name = dns.trim_end_matches('.').to_string();
+                    }
+                }
+            }
+            break;
+        } else if PathBuf::from(bin).exists() {
+            installed = true;
+        }
+    }
+
+    TailscaleInfo {
+        installed,
+        connected: !ip.is_empty(),
+        ip,
+        dns_name,
+    }
+}
+
 #[tauri::command]
 fn get_app_version(app: tauri::AppHandle) -> String {
     app.package_info().version.to_string()
@@ -901,6 +956,7 @@ pub fn run() {
             open_folder_path,
             sync_user_context,
             detect_installed_engines,
+            detect_tailscale,
             get_system_specs,
             pick_and_scan_project_folder,
             list_linked_folders,

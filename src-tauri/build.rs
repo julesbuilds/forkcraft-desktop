@@ -7,6 +7,7 @@ fn main() {
                 "open_folder_path",
                 "sync_user_context",
                 "detect_installed_engines",
+                "detect_tailscale",
                 "get_system_specs",
                 "pick_and_scan_project_folder",
                 "list_linked_folders",

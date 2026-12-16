@@ -19,6 +19,7 @@
     "allow-open-folder-path",
     "allow-sync-user-context",
     "allow-detect-installed-engines",
+    "allow-detect-tailscale",
     "allow-get-system-specs",
     "allow-pick-and-scan-project-folder",
     "allow-list-linked-folders",
