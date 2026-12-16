@@ -14,6 +14,7 @@ fn main() {
                 "unlink_project_folder",
                 "scan_folder_files",
                 "write_squad_file",
+                "decipher_game_folder",
                 "get_app_version",
                 "check_for_update",
                 "install_update",

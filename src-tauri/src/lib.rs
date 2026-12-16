@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -64,6 +64,33 @@ pub struct SquadLocalFile {
     pub rel_path: String,
     pub size_bytes: u64,
     pub modified_sec: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderCandidate {
+    pub rel_path: String,
+    pub engine: String,
+    pub engine_version: String,
+    pub entry_point: String,
+    pub source_files: usize,
+    pub asset_files: usize,
+    pub score: i32,
+    pub recommended: bool,
+    pub classification: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecipherResult {
+    pub root_path: String,
+    pub recommended_path: String,
+    pub recommended_engine: String,
+    pub recommended_cover_path: String,
+    pub total_bytes: u64,
+    pub bloat_bytes: u64,
+    pub empty_ghost_dirs: usize,
+    pub candidates: Vec<FolderCandidate>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -574,6 +601,710 @@ fn write_squad_file(folder_path: String, rel_path: String, content: String) -> R
 
     let canonical_written = fs::canonicalize(&final_path).unwrap_or(final_path);
     Ok(canonical_written.to_string_lossy().to_string())
+}
+
+fn is_bloat_dir(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        ".git"
+            | ".godot"
+            | "node_modules"
+            | ".import"
+            | "library"
+            | "temp"
+            | "intermediate"
+            | "deriveddatacache"
+            | ".venv"
+            | "__pycache__"
+    )
+}
+
+fn bloat_dir_size(dir: &Path, depth: u32, visited: &mut usize) -> u64 {
+    const MAX_BLOAT_DEPTH: u32 = 12;
+    const MAX_BLOAT_FILES: usize = 50_000;
+    if depth > MAX_BLOAT_DEPTH || *visited >= MAX_BLOAT_FILES {
+        return 0;
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return 0,
+    };
+    let mut bytes: u64 = 0;
+    for entry in entries.flatten() {
+        if *visited >= MAX_BLOAT_FILES {
+            break;
+        }
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(_) => continue,
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            bytes += bloat_dir_size(&entry.path(), depth + 1, visited);
+        } else if ft.is_file() {
+            *visited += 1;
+            if let Ok(meta) = entry.metadata() {
+                bytes += meta.len();
+            }
+        }
+    }
+    bytes
+}
+
+fn is_source_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "gd" | "cs"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "html"
+            | "htm"
+            | "css"
+            | "lua"
+            | "rs"
+            | "cpp"
+            | "cc"
+            | "cxx"
+            | "c"
+            | "h"
+            | "hpp"
+            | "py"
+            | "gdshader"
+            | "glsl"
+            | "wgsl"
+            | "hlsl"
+            | "tscn"
+    )
+}
+
+fn is_asset_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "png" | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "svg"
+            | "bmp"
+            | "tga"
+            | "hdr"
+            | "exr"
+            | "glb"
+            | "gltf"
+            | "fbx"
+            | "obj"
+            | "dae"
+            | "blend"
+            | "vox"
+            | "wav"
+            | "mp3"
+            | "ogg"
+            | "flac"
+            | "m4a"
+            | "ttf"
+            | "otf"
+            | "woff"
+            | "woff2"
+            | "mp4"
+            | "webm"
+            | "ogv"
+            | "uasset"
+            | "umap"
+            | "tres"
+            | "res"
+    )
+}
+
+fn path_has_archive_signal(rel_path: &str) -> bool {
+    if rel_path == "." {
+        return false;
+    }
+    for seg in rel_path.split('/') {
+        let low = seg.to_lowercase();
+        for tok in low.split(|c: char| matches!(c, '_' | '-' | '.' | ' ')) {
+            if matches!(
+                tok,
+                "archive"
+                    | "archives"
+                    | "backup"
+                    | "backups"
+                    | "bak"
+                    | "old"
+                    | "legacy"
+                    | "deprecated"
+                    | "unused"
+                    | "trash"
+                    | "junk"
+                    | "copy"
+                    | "prev"
+                    | "previous"
+                    | "obsolete"
+                    | "attic"
+                    | "snapshot"
+                    | "snapshots"
+                    | "export"
+                    | "exports"
+                    | "dist"
+                    | "build"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn path_has_lab_signal(rel_path: &str) -> bool {
+    if rel_path == "." {
+        return false;
+    }
+    for seg in rel_path.split('/') {
+        let low = seg.to_lowercase();
+        for tok in low.split(|c: char| matches!(c, '_' | '-' | '.' | ' ')) {
+            if matches!(
+                tok,
+                "lab"
+                    | "labs"
+                    | "test"
+                    | "tests"
+                    | "testing"
+                    | "bench"
+                    | "benchmark"
+                    | "benchmarks"
+                    | "proto"
+                    | "prototype"
+                    | "prototypes"
+                    | "sandbox"
+                    | "scratch"
+                    | "experiment"
+                    | "experiments"
+                    | "playground"
+                    | "demo"
+                    | "demos"
+                    | "sample"
+                    | "samples"
+                    | "example"
+                    | "examples"
+                    | "spike"
+                    | "poc"
+                    | "wip"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_pbr_or_utility_texture(stem_lower: &str) -> bool {
+    for suffix in ["_n", "_r", "_m", "_d", "_s", "_ao", "_orm", "_arm"] {
+        if stem_lower.ends_with(suffix) {
+            return true;
+        }
+    }
+    for tok in stem_lower.split(|c: char| matches!(c, '_' | '-' | '.' | ' ')) {
+        if matches!(
+            tok,
+            "normal"
+                | "nrm"
+                | "norm"
+                | "roughness"
+                | "rough"
+                | "metallic"
+                | "metal"
+                | "metalness"
+                | "specular"
+                | "spec"
+                | "ao"
+                | "occlusion"
+                | "height"
+                | "bump"
+                | "displacement"
+                | "disp"
+                | "emissive"
+                | "albedo"
+                | "diffuse"
+                | "opacity"
+                | "alpha"
+                | "mask"
+                | "lut"
+                | "noise"
+                | "tilemap"
+                | "tileset"
+                | "spritesheet"
+                | "atlas"
+                | "cursor"
+                | "uv"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn cover_keyword_score(stem_lower: &str) -> i32 {
+    let mut best = 0;
+    for tok in stem_lower.split(|c: char| matches!(c, '_' | '-' | '.' | ' ')) {
+        let s = match tok {
+            "cover" | "keyart" | "boxart" | "capsule" | "header" => 100,
+            "banner" | "hero" | "poster" | "promo" | "thumbnail" | "thumb" => 85,
+            "title" | "splash" => 75,
+            "screenshot" | "screen" | "preview" | "gameplay" => 60,
+            "logo" => 45,
+            "icon" => 30,
+            _ => 0,
+        };
+        if s > best {
+            best = s;
+        }
+    }
+    if best == 0 {
+        if stem_lower.contains("cover") || stem_lower.contains("keyart") || stem_lower.contains("boxart") {
+            best = 95;
+        } else if stem_lower.contains("banner") || stem_lower.contains("thumbnail") {
+            best = 80;
+        } else if stem_lower.contains("title") || stem_lower.contains("splash") {
+            best = 70;
+        } else if stem_lower.contains("screenshot") {
+            best = 55;
+        } else if stem_lower.contains("logo") {
+            best = 40;
+        } else if stem_lower.contains("icon") {
+            best = 25;
+        }
+    }
+    best
+}
+
+struct RawCandidate {
+    rel_path: String,
+    engine: String,
+    engine_version: String,
+    entry_point: String,
+    entry_valid: bool,
+    source_files: usize,
+    asset_files: usize,
+    has_git: bool,
+    depth: u32,
+}
+
+struct CoverCandidate {
+    full_path: String,
+    rel_path: String,
+    base_score: i32,
+    size_bytes: u64,
+    depth: u32,
+}
+
+struct DecipherWalkState {
+    total_bytes: u64,
+    bloat_bytes: u64,
+    empty_ghost_dirs: usize,
+    candidates: Vec<RawCandidate>,
+    covers: Vec<CoverCandidate>,
+}
+
+fn detect_dir_candidate(
+    dir: &Path,
+    direct_files: &[String],
+) -> Option<(String, String, String, bool)> {
+    // 1. Godot (project.godot)
+    if direct_files.iter().any(|f| f == "project.godot") {
+        let mut version = String::new();
+        let mut entry = String::new();
+        let mut entry_valid = false;
+        if let Ok(txt) = fs::read_to_string(dir.join("project.godot")) {
+            for line in txt.lines() {
+                let trimmed = line.trim();
+                if version.is_empty() && trimmed.contains("config/features") {
+                    let ver = extract_semver(trimmed);
+                    if !ver.is_empty() {
+                        version = ver;
+                    }
+                }
+                if entry.is_empty() && trimmed.starts_with("run/main_scene") {
+                    if let Some((_, rhs)) = trimmed.split_once('=') {
+                        let cleaned = rhs.trim().trim_matches('"').trim_matches('\'');
+                        let rel_scene = cleaned.strip_prefix("res://").unwrap_or(cleaned);
+                        if !rel_scene.is_empty() {
+                            entry = rel_scene.to_string();
+                            entry_valid = dir.join(rel_scene).is_file();
+                        }
+                    }
+                }
+            }
+        }
+        return Some(("godot".to_string(), version, entry, entry_valid));
+    }
+
+    // 2. Unreal (*.uproject)
+    if let Some(uproj) = direct_files.iter().find(|f| f.to_lowercase().ends_with(".uproject")) {
+        let mut version = String::new();
+        if let Ok(txt) = fs::read_to_string(dir.join(uproj)) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
+                if let Some(ev) = val.get("EngineAssociation").and_then(|v| v.as_str()) {
+                    version = ev.to_string();
+                }
+            }
+        }
+        return Some(("unreal".to_string(), version, uproj.clone(), true));
+    }
+
+    // 3. HTML5 / Web (index.html)
+    if let Some(idx) = direct_files.iter().find(|f| f.eq_ignore_ascii_case("index.html")) {
+        return Some(("html5".to_string(), String::new(), idx.clone(), true));
+    }
+
+    // 4. Node / Web package (package.json)
+    if direct_files.iter().any(|f| f == "package.json") {
+        let mut engine = "node".to_string();
+        let mut entry = String::new();
+        let mut entry_valid = false;
+        if let Ok(txt) = fs::read_to_string(dir.join("package.json")) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
+                if let Some(main) = val.get("main").and_then(|v| v.as_str()) {
+                    let clean = main.trim().trim_start_matches("./");
+                    if !clean.is_empty() {
+                        entry = clean.to_string();
+                        entry_valid = dir.join(clean).is_file();
+                    }
+                }
+                let has_web_dep = ["dependencies", "devDependencies"].iter().any(|k| {
+                    val.get(*k)
+                        .and_then(|d| d.as_object())
+                        .map(|obj| {
+                            obj.keys().any(|dep| {
+                                matches!(
+                                    dep.as_str(),
+                                    "vite" | "phaser" | "three" | "pixi.js" | "kaplay" | "kaboom" | "react" | "svelte"
+                                )
+                            })
+                        })
+                        .unwrap_or(false)
+                });
+                if has_web_dep {
+                    engine = "html5".to_string();
+                }
+            }
+        }
+        if !entry_valid {
+            for fallback in [
+                "public/index.html",
+                "src/main.ts",
+                "src/main.js",
+                "src/index.ts",
+                "src/index.js",
+                "index.js",
+                "main.js",
+            ] {
+                if dir.join(fallback).is_file() {
+                    entry = fallback.to_string();
+                    entry_valid = true;
+                    if fallback.ends_with(".html") {
+                        engine = "html5".to_string();
+                    }
+                    break;
+                }
+            }
+        }
+        return Some((engine, String::new(), entry, entry_valid));
+    }
+
+    None
+}
+
+/// Recursive single-pass walk returning `(source_files, asset_files, has_real_content)`.
+fn walk_decipher(
+    root: &Path,
+    dir: &Path,
+    depth: u32,
+    state: &mut DecipherWalkState,
+) -> (usize, usize, bool) {
+    const MAX_DECIPHER_DEPTH: u32 = 8;
+    if depth > MAX_DECIPHER_DEPTH {
+        return (0, 0, true);
+    }
+
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return (0, 0, false),
+    };
+
+    let mut source_files: usize = 0;
+    let mut asset_files: usize = 0;
+    let mut has_real_content = false;
+    let mut has_git = false;
+    let mut direct_files: Vec<String> = Vec::new();
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+
+    for entry in entries.flatten() {
+        let ft = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(_) => continue,
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let name_lower = name.to_lowercase();
+        let path = entry.path();
+
+        if ft.is_dir() {
+            if name_lower == ".git" {
+                has_git = true;
+            }
+            if is_bloat_dir(&name_lower) {
+                has_real_content = true;
+                let mut visited = 0;
+                let sz = bloat_dir_size(&path, 0, &mut visited);
+                state.bloat_bytes += sz;
+                state.total_bytes += sz;
+                continue;
+            }
+            subdirs.push(path);
+        } else if ft.is_file() {
+            if name_lower == ".ds_store" || name_lower == "thumbs.db" {
+                continue;
+            }
+            has_real_content = true;
+            let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            state.total_bytes += size_bytes;
+            direct_files.push(name.clone());
+
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_lowercase())
+                .unwrap_or_default();
+            if is_source_ext(&ext) {
+                source_files += 1;
+            } else if is_asset_ext(&ext) {
+                asset_files += 1;
+            }
+
+            // Cover photo candidate check (.png / .jpg / .jpeg / .webp)
+            if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") && size_bytes >= 1024 {
+                let stem_lower = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_lowercase())
+                    .unwrap_or_default();
+                if !is_pbr_or_utility_texture(&stem_lower) {
+                    let kw_score = cover_keyword_score(&stem_lower);
+                    if kw_score > 0 {
+                        let rel_path = path
+                            .strip_prefix(root)
+                            .map(|p| p.to_string_lossy().replace('\\', "/"))
+                            .unwrap_or_else(|_| name.clone());
+                        state.covers.push(CoverCandidate {
+                            full_path: path.to_string_lossy().to_string(),
+                            rel_path,
+                            base_score: kw_score,
+                            size_bytes,
+                            depth,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    for sub in subdirs {
+        let (sub_src, sub_ast, sub_has_content) = walk_decipher(root, &sub, depth + 1, state);
+        source_files += sub_src;
+        asset_files += sub_ast;
+        if sub_has_content {
+            has_real_content = true;
+        } else {
+            state.empty_ghost_dirs += 1;
+        }
+    }
+
+    if let Some((engine, engine_version, entry_point, entry_valid)) =
+        detect_dir_candidate(dir, &direct_files)
+    {
+        let rel_path = match dir.strip_prefix(root) {
+            Ok(rel) if rel.as_os_str().is_empty() => ".".to_string(),
+            Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
+            Err(_) => ".".to_string(),
+        };
+        state.candidates.push(RawCandidate {
+            rel_path,
+            engine,
+            engine_version,
+            entry_point,
+            entry_valid,
+            source_files,
+            asset_files,
+            has_git,
+            depth,
+        });
+    }
+
+    (source_files, asset_files, has_real_content)
+}
+
+/// Multi-signal Messy Folder Decipherer + Auto Cover-Photo Finder.
+#[tauri::command]
+fn decipher_game_folder(folder_path: String) -> Result<DecipherResult, String> {
+    let root = PathBuf::from(&folder_path);
+    if !root.is_dir() {
+        return Err(format!(
+            "Folder does not exist or is not a directory: {}",
+            folder_path
+        ));
+    }
+
+    let mut state = DecipherWalkState {
+        total_bytes: 0,
+        bloat_bytes: 0,
+        empty_ghost_dirs: 0,
+        candidates: Vec::new(),
+        covers: Vec::new(),
+    };
+
+    walk_decipher(&root, &root, 0, &mut state);
+
+    let all_rel_paths: Vec<String> = state.candidates.iter().map(|c| c.rel_path.clone()).collect();
+
+    let mut scored: Vec<FolderCandidate> = state
+        .candidates
+        .into_iter()
+        .map(|raw| {
+            let is_archive = path_has_archive_signal(&raw.rel_path);
+            let is_lab = path_has_lab_signal(&raw.rel_path);
+            let is_nested = all_rel_paths.iter().any(|other| {
+                if other == &raw.rel_path {
+                    return false;
+                }
+                if other == "." {
+                    true
+                } else {
+                    raw.rel_path.starts_with(&format!("{}/", other))
+                }
+            });
+
+            let mut score: i32 = 0;
+            if raw.entry_valid {
+                score += 20;
+            } else {
+                score -= 25;
+            }
+            if raw.source_files >= 5 {
+                score += 25;
+            }
+            if raw.has_git {
+                score += 25;
+            }
+            if raw.depth <= 1 && !is_archive && !is_lab {
+                score += 15;
+            }
+            if is_archive {
+                score -= 60;
+            }
+            if is_lab {
+                score -= 55;
+            }
+            if is_nested {
+                score -= 40;
+            }
+
+            let classification = if is_archive {
+                "archive"
+            } else if is_lab {
+                "lab"
+            } else if is_nested {
+                "nested"
+            } else if score >= 20 {
+                "project"
+            } else {
+                "stub"
+            }
+            .to_string();
+
+            FolderCandidate {
+                rel_path: raw.rel_path,
+                engine: raw.engine,
+                engine_version: raw.engine_version,
+                entry_point: raw.entry_point,
+                source_files: raw.source_files,
+                asset_files: raw.asset_files,
+                score,
+                recommended: false,
+                classification,
+            }
+        })
+        .collect();
+
+    scored.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| b.source_files.cmp(&a.source_files))
+            .then_with(|| a.rel_path.len().cmp(&b.rel_path.len()))
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+
+    let root_path = root.to_string_lossy().to_string();
+    let (recommended_rel, recommended_path, recommended_engine) =
+        if let Some(top) = scored.first_mut() {
+            top.recommended = true;
+            if top.classification == "project" || top.classification == "stub" {
+                top.classification = "primary".to_string();
+            }
+            let abs = if top.rel_path == "." {
+                root_path.clone()
+            } else {
+                root.join(&top.rel_path).to_string_lossy().to_string()
+            };
+            (top.rel_path.clone(), abs, top.engine.clone())
+        } else {
+            (String::new(), root_path.clone(), String::new())
+        };
+
+    // Rank cover photo candidates
+    let mut best_cover_path = String::new();
+    let mut best_cover_score = i32::MIN;
+    for cov in state.covers {
+        let mut s = cov.base_score;
+        if !recommended_rel.is_empty()
+            && (recommended_rel == "."
+                || cov.rel_path.starts_with(&format!("{}/", recommended_rel)))
+        {
+            s += 20;
+        }
+        if cov.depth <= 2 {
+            s += 15;
+        }
+        if cov.size_bytes >= 50 * 1024 {
+            s += 15;
+        } else if cov.size_bytes >= 10 * 1024 {
+            s += 5;
+        }
+        if path_has_archive_signal(&cov.rel_path) || path_has_lab_signal(&cov.rel_path) {
+            s -= 40;
+        }
+        if s > best_cover_score {
+            best_cover_score = s;
+            best_cover_path = cov.full_path;
+        }
+    }
+
+    Ok(DecipherResult {
+        root_path,
+        recommended_path,
+        recommended_engine,
+        recommended_cover_path: best_cover_path,
+        total_bytes: state.total_bytes,
+        bloat_bytes: state.bloat_bytes,
+        empty_ghost_dirs: state.empty_ghost_dirs,
+        candidates: scored,
+    })
 }
 
 /// Writes workspace metadata strictly for whoever is currently signed in (zero hardcoded credentials).
@@ -1133,6 +1864,7 @@ pub fn run() {
             unlink_project_folder,
             scan_folder_files,
             write_squad_file,
+            decipher_game_folder,
             get_app_version,
             check_for_update,
             install_update

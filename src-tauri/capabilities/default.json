@@ -26,6 +26,7 @@
     "allow-unlink-project-folder",
     "allow-scan-folder-files",
     "allow-write-squad-file",
+    "allow-decipher-game-folder",
     "allow-get-app-version",
     "allow-check-for-update",
     "allow-install-update"
