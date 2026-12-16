@@ -204,6 +204,22 @@ fn open_folder_path(path: String) -> Result<(), String> {
     Ok(())
 }
 
+/// Opens an https:// or http:// URL directly in the user's default system browser.
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("Only http:// and https:// URLs are allowed".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    Command::new("open").arg(trimmed).spawn().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "windows")]
+    Command::new("cmd").args(["/C", "start", "", trimmed]).spawn().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "linux")]
+    Command::new("xdg-open").arg(trimmed).spawn().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 fn find_godot_binary() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
@@ -1999,6 +2015,7 @@ pub fn run() {
             ensure_workspace_folder,
             open_workspace_folder,
             open_folder_path,
+            open_external_url,
             launch_godot_game,
             sync_user_context,
             detect_installed_engines,

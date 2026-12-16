@@ -5,6 +5,7 @@ fn main() {
                 "ensure_workspace_folder",
                 "open_workspace_folder",
                 "open_folder_path",
+                "open_external_url",
                 "launch_godot_game",
                 "sync_user_context",
                 "detect_installed_engines",
