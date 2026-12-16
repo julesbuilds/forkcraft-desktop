@@ -13,6 +13,14 @@
     ]
   },
   "permissions": [
-    "core:default"
+    "core:default",
+    "allow-ensure-workspace-folder",
+    "allow-open-workspace-folder",
+    "allow-sync-user-context",
+    "allow-detect-installed-engines",
+    "allow-get-system-specs",
+    "allow-get-app-version",
+    "allow-check-for-update",
+    "allow-install-update"
   ]
 }
