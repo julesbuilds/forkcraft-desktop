@@ -43,17 +43,12 @@ jobs:
         with:
           targets: ${{ matrix.platform == 'macos-14' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
-      - name: Rust build cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "./src-tauri -> target"
-
       - name: Install Tauri CLI & generate platform icons
         run: |
           npm install
           npx tauri icon src-tauri/icons/icon.png
 
-      - name: Build & publish signed GitHub Release + latest.json
+      - name: Build & upload assets to DRAFT GitHub Release
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -63,6 +58,28 @@ jobs:
           tagName: v__VERSION__
           releaseName: "ForkCraft Desktop v__VERSION__"
           releaseBody: "Auto-updating ForkCraft Desktop release for macOS (Apple Silicon + Intel), Windows, and Linux."
-          releaseDraft: false
+          releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
+
+  # Gate: ONLY publish the release if ALL 3 platforms succeeded AND macOS .app.tar.gz is attached
+  publish-release:
+    needs: [publish-tauri]
+    if: ${{ success() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all OS assets and publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          RELEASE_JSON=$(gh api "repos/${{ github.repository }}/releases" --jq ".[] | select(.tag_name == \"${TAG_NAME}\")")
+          RELEASE_ID=$(echo "$RELEASE_JSON" | jq -r '.id')
+          ASSETS=$(echo "$RELEASE_JSON" | jq -r '.assets[].name')
+          echo "Found assets for ${TAG_NAME}:"
+          echo "$ASSETS"
+          echo "$ASSETS" | grep -q '\.app\.tar\.gz$' || { echo "ERROR: Missing macOS .app.tar.gz asset! Keeping release as draft."; exit 1; }
+          echo "$ASSETS" | grep -q '\.exe$' || { echo "ERROR: Missing Windows .exe asset! Keeping release as draft."; exit 1; }
+          echo "$ASSETS" | grep -q '\.AppImage$' || { echo "ERROR: Missing Linux .AppImage asset! Keeping release as draft."; exit 1; }
+          gh api -X PATCH "repos/${{ github.repository }}/releases/${RELEASE_ID}" -f draft=false
+          echo "Published ${TAG_NAME} with all OS assets verified!"

@@ -165,6 +165,80 @@ fn fetch_latest_release() -> Result<serde_json::Value, String> {
     serde_json::from_slice(&out.stdout).map_err(|e| format!("Invalid release JSON: {}", e))
 }
 
+fn sanitize_id(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect()
+}
+
+fn open_in_file_manager(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    Command::new("open").arg(path).spawn().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "windows")]
+    Command::new("explorer").arg(path).spawn().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "linux")]
+    Command::new("xdg-open").arg(path).spawn().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn find_mac_apps(keyword: &str) -> Vec<PathBuf> {
+    let mut app_dirs = vec![PathBuf::from("/Applications")];
+    if let Some(home) = dirs::home_dir() {
+        app_dirs.push(home.join("Applications"));
+    }
+    let mut apps = Vec::new();
+    for dir in app_dirs {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_lowercase();
+                if name.ends_with(".app") && name.contains(keyword) {
+                    apps.push(entry.path());
+                }
+            }
+        }
+    }
+    apps.sort();
+    apps
+}
+
+fn parse_godot_project(dir: &Path) -> (String, String, bool) {
+    let mut version = String::new();
+    let mut entry = String::new();
+    let mut entry_valid = false;
+    if let Ok(txt) = fs::read_to_string(dir.join("project.godot")) {
+        for line in txt.lines() {
+            let trimmed = line.trim();
+            if version.is_empty() && trimmed.contains("config/features") {
+                let ver = extract_semver(trimmed);
+                if !ver.is_empty() {
+                    version = ver;
+                }
+            }
+            if entry.is_empty() && trimmed.starts_with("run/main_scene") {
+                if let Some((_, rhs)) = trimmed.split_once('=') {
+                    let cleaned = rhs.trim().trim_matches('"').trim_matches('\'');
+                    let rel_scene = cleaned.strip_prefix("res://").unwrap_or(cleaned);
+                    if !rel_scene.is_empty() {
+                        entry = rel_scene.to_string();
+                        entry_valid = dir.join(rel_scene).is_file();
+                    }
+                }
+            }
+        }
+    }
+    (version, entry, entry_valid)
+}
+
+fn read_uproject_version(path: &Path) -> String {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|txt| serde_json::from_str::<serde_json::Value>(&txt).ok())
+        .and_then(|val| val.get("EngineAssociation").and_then(|v| v.as_str()).map(str::to_string))
+        .unwrap_or_default()
+}
+
 /// Automatically creates ~/Games/ForkCraft and ~/Games/ForkCraft/games on first launch.
 #[tauri::command]
 fn ensure_workspace_folder() -> Result<String, String> {
@@ -179,13 +253,7 @@ fn ensure_workspace_folder() -> Result<String, String> {
 fn open_workspace_folder() -> Result<(), String> {
     let dir = workspace_dir()?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    #[cfg(target_os = "macos")]
-    Command::new("open").arg(&dir).spawn().map_err(|e| e.to_string())?;
-    #[cfg(target_os = "windows")]
-    Command::new("explorer").arg(&dir).spawn().map_err(|e| e.to_string())?;
-    #[cfg(target_os = "linux")]
-    Command::new("xdg-open").arg(&dir).spawn().map_err(|e| e.to_string())?;
-    Ok(())
+    open_in_file_manager(&dir)
 }
 
 /// Opens any linked local folder in Finder (macOS), Explorer (Windows), or xdg-open (Linux).
@@ -195,13 +263,7 @@ fn open_folder_path(path: String) -> Result<(), String> {
     if !p.exists() {
         return Err(format!("Folder no longer exists: {}", path));
     }
-    #[cfg(target_os = "macos")]
-    Command::new("open").arg(&p).spawn().map_err(|e| e.to_string())?;
-    #[cfg(target_os = "windows")]
-    Command::new("explorer").arg(&p).spawn().map_err(|e| e.to_string())?;
-    #[cfg(target_os = "linux")]
-    Command::new("xdg-open").arg(&p).spawn().map_err(|e| e.to_string())?;
-    Ok(())
+    open_in_file_manager(&p)
 }
 
 /// Opens an https:// or http:// URL directly in the user's default system browser.
@@ -232,42 +294,25 @@ fn find_godot_binary() -> Option<String> {
             }
         }
 
-        let mut app_dirs = vec![PathBuf::from("/Applications")];
-        if let Some(home) = dirs::home_dir() {
-            app_dirs.push(home.join("Applications"));
-        }
-        for app_dir in app_dirs {
-            if let Ok(entries) = fs::read_dir(&app_dir) {
-                let mut apps: Vec<PathBuf> = entries
+        for app in find_mac_apps("godot") {
+            let name = app.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if !name.starts_with("godot") {
+                continue;
+            }
+            if let Ok(bins) = fs::read_dir(app.join("Contents").join("MacOS")) {
+                let mut bin_paths: Vec<PathBuf> = bins
                     .flatten()
                     .map(|e| e.path())
                     .filter(|p| {
-                        let name = p
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_lowercase())
-                            .unwrap_or_default();
-                        name.starts_with("godot") && name.ends_with(".app")
+                        p.is_file()
+                            && p.file_name()
+                                .map(|n| n.to_string_lossy().to_lowercase().starts_with("godot"))
+                                .unwrap_or(false)
                     })
                     .collect();
-                apps.sort();
-                for app in apps {
-                    let macos_dir = app.join("Contents").join("MacOS");
-                    if let Ok(bins) = fs::read_dir(&macos_dir) {
-                        let mut bin_paths: Vec<PathBuf> = bins
-                            .flatten()
-                            .map(|e| e.path())
-                            .filter(|p| {
-                                p.is_file()
-                                    && p.file_name()
-                                        .map(|n| n.to_string_lossy().to_lowercase().starts_with("godot"))
-                                        .unwrap_or(false)
-                            })
-                            .collect();
-                        bin_paths.sort();
-                        if let Some(bin) = bin_paths.first() {
-                            return Some(bin.to_string_lossy().to_string());
-                        }
-                    }
+                bin_paths.sort();
+                if let Some(bin) = bin_paths.first() {
+                    return Some(bin.to_string_lossy().to_string());
                 }
             }
         }
@@ -436,18 +481,10 @@ fn inspect_project_folder(folder: &PathBuf) -> LinkedProjectFolder {
     let mut engine_version = String::new();
 
     // 1. Godot (project.godot)
-    if let Ok(txt) = fs::read_to_string(folder.join("project.godot")) {
+    if folder.join("project.godot").is_file() {
         engine_id = "godot".to_string();
         engine_label = "Godot Engine".to_string();
-        for line in txt.lines() {
-            if line.contains("config/features") {
-                let ver = extract_semver(line);
-                if !ver.is_empty() {
-                    engine_version = ver;
-                    break;
-                }
-            }
-        }
+        engine_version = parse_godot_project(folder).0;
     } else if let Ok(entries) = fs::read_dir(folder) {
         // 2. Unreal (*.uproject) or Blender (*.blend) or Recoil (modinfo.lua) or Bevy (Cargo.toml)
         let mut found_ue = false;
@@ -457,13 +494,7 @@ fn inspect_project_folder(folder: &PathBuf) -> LinkedProjectFolder {
             if fname.ends_with(".uproject") {
                 engine_id = "unreal".to_string();
                 engine_label = "Unreal Engine".to_string();
-                if let Ok(txt) = fs::read_to_string(entry.path()) {
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
-                        if let Some(ev) = val.get("EngineAssociation").and_then(|v| v.as_str()) {
-                            engine_version = ev.to_string();
-                        }
-                    }
-                }
+                engine_version = read_uproject_version(&entry.path());
                 found_ue = true;
                 break;
             }
@@ -500,14 +531,7 @@ fn inspect_project_folder(folder: &PathBuf) -> LinkedProjectFolder {
     let mut total_bytes: u64 = 0;
     scan_folder_stats(folder, 0, &mut file_count, &mut total_bytes);
     let size_mb = ((total_bytes as f64) / (1024.0 * 1024.0) * 10.0).round() / 10.0;
-
-    let id = format!(
-        "proj-{}",
-        name.to_lowercase()
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-            .collect::<String>()
-    );
+    let id = format!("proj-{}", sanitize_id(&name));
 
     LinkedProjectFolder {
         id,
@@ -766,16 +790,8 @@ fn write_squad_file(folder_path: String, rel_path: String, content: String) -> R
 fn is_bloat_dir(name_lower: &str) -> bool {
     matches!(
         name_lower,
-        ".git"
-            | ".godot"
-            | "node_modules"
-            | ".import"
-            | "library"
-            | "temp"
-            | "intermediate"
-            | "deriveddatacache"
-            | ".venv"
-            | "__pycache__"
+        ".git" | ".godot" | "node_modules" | ".import" | "library" | "temp"
+            | "intermediate" | "deriveddatacache" | ".venv" | "__pycache__"
     )
 }
 
@@ -816,196 +832,76 @@ fn bloat_dir_size(dir: &Path, depth: u32, visited: &mut usize) -> u64 {
 fn is_source_ext(ext: &str) -> bool {
     matches!(
         ext,
-        "gd" | "cs"
-            | "js"
-            | "mjs"
-            | "cjs"
-            | "ts"
-            | "tsx"
-            | "jsx"
-            | "html"
-            | "htm"
-            | "css"
-            | "lua"
-            | "rs"
-            | "cpp"
-            | "cc"
-            | "cxx"
-            | "c"
-            | "h"
-            | "hpp"
-            | "py"
-            | "gdshader"
-            | "glsl"
-            | "wgsl"
-            | "hlsl"
-            | "tscn"
+        "gd" | "cs" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "html" | "htm" | "css"
+            | "lua" | "rs" | "cpp" | "cc" | "cxx" | "c" | "h" | "hpp" | "py" | "gdshader"
+            | "glsl" | "wgsl" | "hlsl" | "tscn"
     )
 }
 
 fn is_asset_ext(ext: &str) -> bool {
     matches!(
         ext,
-        "png" | "jpg"
-            | "jpeg"
-            | "webp"
-            | "gif"
-            | "svg"
-            | "bmp"
-            | "tga"
-            | "hdr"
-            | "exr"
-            | "glb"
-            | "gltf"
-            | "fbx"
-            | "obj"
-            | "dae"
-            | "blend"
-            | "vox"
-            | "wav"
-            | "mp3"
-            | "ogg"
-            | "flac"
-            | "m4a"
-            | "ttf"
-            | "otf"
-            | "woff"
-            | "woff2"
-            | "mp4"
-            | "webm"
-            | "ogv"
-            | "uasset"
-            | "umap"
-            | "tres"
-            | "res"
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "svg" | "bmp" | "tga" | "hdr" | "exr"
+            | "glb" | "gltf" | "fbx" | "obj" | "dae" | "blend" | "vox" | "wav" | "mp3"
+            | "ogg" | "flac" | "m4a" | "ttf" | "otf" | "woff" | "woff2" | "mp4" | "webm"
+            | "ogv" | "uasset" | "umap" | "tres" | "res"
     )
 }
 
-fn path_has_archive_signal(rel_path: &str) -> bool {
+fn path_has_token(rel_path: &str, pred: impl Fn(&str) -> bool) -> bool {
     if rel_path == "." {
         return false;
     }
-    for seg in rel_path.split('/') {
-        let low = seg.to_lowercase();
-        for tok in low.split(|c: char| matches!(c, '_' | '-' | '.' | ' ')) {
-            if matches!(
-                tok,
-                "archive"
-                    | "archives"
-                    | "backup"
-                    | "backups"
-                    | "bak"
-                    | "old"
-                    | "legacy"
-                    | "deprecated"
-                    | "unused"
-                    | "trash"
-                    | "junk"
-                    | "copy"
-                    | "prev"
-                    | "previous"
-                    | "obsolete"
-                    | "attic"
-                    | "snapshot"
-                    | "snapshots"
-                    | "export"
-                    | "exports"
-                    | "dist"
-                    | "build"
-            ) {
-                return true;
-            }
-        }
-    }
-    false
+    rel_path.split('/').any(|seg| {
+        seg.to_lowercase()
+            .split(|c: char| matches!(c, '_' | '-' | '.' | ' '))
+            .any(&pred)
+    })
+}
+
+fn path_has_archive_signal(rel_path: &str) -> bool {
+    path_has_token(rel_path, |tok| {
+        matches!(
+            tok,
+            "archive" | "archives" | "backup" | "backups" | "bak" | "old" | "legacy"
+                | "deprecated" | "unused" | "trash" | "junk" | "copy" | "prev" | "previous"
+                | "obsolete" | "attic" | "snapshot" | "snapshots" | "export" | "exports"
+                | "dist" | "build"
+        )
+    })
 }
 
 fn path_has_lab_signal(rel_path: &str) -> bool {
-    if rel_path == "." {
-        return false;
-    }
-    for seg in rel_path.split('/') {
-        let low = seg.to_lowercase();
-        for tok in low.split(|c: char| matches!(c, '_' | '-' | '.' | ' ')) {
-            if matches!(
-                tok,
-                "lab"
-                    | "labs"
-                    | "test"
-                    | "tests"
-                    | "testing"
-                    | "bench"
-                    | "benchmark"
-                    | "benchmarks"
-                    | "proto"
-                    | "prototype"
-                    | "prototypes"
-                    | "sandbox"
-                    | "scratch"
-                    | "experiment"
-                    | "experiments"
-                    | "playground"
-                    | "demo"
-                    | "demos"
-                    | "sample"
-                    | "samples"
-                    | "example"
-                    | "examples"
-                    | "spike"
-                    | "poc"
-                    | "wip"
-            ) {
-                return true;
-            }
-        }
-    }
-    false
+    path_has_token(rel_path, |tok| {
+        matches!(
+            tok,
+            "lab" | "labs" | "test" | "tests" | "testing" | "bench" | "benchmark"
+                | "benchmarks" | "proto" | "prototype" | "prototypes" | "sandbox" | "scratch"
+                | "experiment" | "experiments" | "playground" | "demo" | "demos" | "sample"
+                | "samples" | "example" | "examples" | "spike" | "poc" | "wip"
+        )
+    })
 }
 
 fn is_pbr_or_utility_texture(stem_lower: &str) -> bool {
-    for suffix in ["_n", "_r", "_m", "_d", "_s", "_ao", "_orm", "_arm"] {
-        if stem_lower.ends_with(suffix) {
-            return true;
-        }
+    if ["_n", "_r", "_m", "_d", "_s", "_ao", "_orm", "_arm"]
+        .iter()
+        .any(|s| stem_lower.ends_with(s))
+    {
+        return true;
     }
-    for tok in stem_lower.split(|c: char| matches!(c, '_' | '-' | '.' | ' ')) {
-        if matches!(
-            tok,
-            "normal"
-                | "nrm"
-                | "norm"
-                | "roughness"
-                | "rough"
-                | "metallic"
-                | "metal"
-                | "metalness"
-                | "specular"
-                | "spec"
-                | "ao"
-                | "occlusion"
-                | "height"
-                | "bump"
-                | "displacement"
-                | "disp"
-                | "emissive"
-                | "albedo"
-                | "diffuse"
-                | "opacity"
-                | "alpha"
-                | "mask"
-                | "lut"
-                | "noise"
-                | "tilemap"
-                | "tileset"
-                | "spritesheet"
-                | "atlas"
-                | "cursor"
-                | "uv"
-        ) {
-            return true;
-        }
-    }
-    false
+    stem_lower
+        .split(|c: char| matches!(c, '_' | '-' | '.' | ' '))
+        .any(|tok| {
+            matches!(
+                tok,
+                "normal" | "nrm" | "norm" | "roughness" | "rough" | "metallic" | "metal"
+                    | "metalness" | "specular" | "spec" | "ao" | "occlusion" | "height" | "bump"
+                    | "displacement" | "disp" | "emissive" | "albedo" | "diffuse" | "opacity"
+                    | "alpha" | "mask" | "lut" | "noise" | "tilemap" | "tileset" | "spritesheet"
+                    | "atlas" | "cursor" | "uv"
+            )
+        })
 }
 
 fn cover_keyword_score(stem_lower: &str) -> i32 {
@@ -1076,43 +972,13 @@ fn detect_dir_candidate(
 ) -> Option<(String, String, String, bool)> {
     // 1. Godot (project.godot)
     if direct_files.iter().any(|f| f == "project.godot") {
-        let mut version = String::new();
-        let mut entry = String::new();
-        let mut entry_valid = false;
-        if let Ok(txt) = fs::read_to_string(dir.join("project.godot")) {
-            for line in txt.lines() {
-                let trimmed = line.trim();
-                if version.is_empty() && trimmed.contains("config/features") {
-                    let ver = extract_semver(trimmed);
-                    if !ver.is_empty() {
-                        version = ver;
-                    }
-                }
-                if entry.is_empty() && trimmed.starts_with("run/main_scene") {
-                    if let Some((_, rhs)) = trimmed.split_once('=') {
-                        let cleaned = rhs.trim().trim_matches('"').trim_matches('\'');
-                        let rel_scene = cleaned.strip_prefix("res://").unwrap_or(cleaned);
-                        if !rel_scene.is_empty() {
-                            entry = rel_scene.to_string();
-                            entry_valid = dir.join(rel_scene).is_file();
-                        }
-                    }
-                }
-            }
-        }
+        let (version, entry, entry_valid) = parse_godot_project(dir);
         return Some(("godot".to_string(), version, entry, entry_valid));
     }
 
     // 2. Unreal (*.uproject)
     if let Some(uproj) = direct_files.iter().find(|f| f.to_lowercase().ends_with(".uproject")) {
-        let mut version = String::new();
-        if let Ok(txt) = fs::read_to_string(dir.join(uproj)) {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
-                if let Some(ev) = val.get("EngineAssociation").and_then(|v| v.as_str()) {
-                    version = ev.to_string();
-                }
-            }
-        }
+        let version = read_uproject_version(&dir.join(uproj));
         return Some(("unreal".to_string(), version, uproj.clone(), true));
     }
 
@@ -1494,23 +1360,6 @@ fn detect_installed_engines() -> Vec<DetectedEngine> {
     let mut found: Vec<DetectedEngine> = Vec::new();
     let home = dirs::home_dir().unwrap_or_default();
 
-    // Helper: collect all .app bundles in /Applications and ~/Applications whose name matches a keyword
-    #[cfg(target_os = "macos")]
-    let find_mac_apps = |keyword: &str| -> Vec<PathBuf> {
-        let mut apps = Vec::new();
-        for dir in [PathBuf::from("/Applications"), home.join("Applications")] {
-            if let Ok(entries) = fs::read_dir(&dir) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name().to_string_lossy().to_lowercase();
-                    if name.ends_with(".app") && name.contains(keyword) {
-                        apps.push(entry.path());
-                    }
-                }
-            }
-        }
-        apps
-    };
-
     // 1. Godot (supports multiple installed Godot versions side-by-side, e.g. 4.4 and 4.6!)
     let mut godot_versions: Vec<String> = Vec::new();
     let mut godot_path = String::new();
@@ -1749,6 +1598,21 @@ fn get_app_version(app: tauri::AppHandle) -> String {
     app.package_info().version.to_string()
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn parse_root_disk_gb() -> (u64, u64) {
+    if let Some(df) = run_version_cmd("df", &["-k", "/"]) {
+        if let Some(line) = df.lines().nth(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 4 {
+                let total = cols[1].parse::<u64>().unwrap_or(0) / (1024 * 1024);
+                let free = cols[3].parse::<u64>().unwrap_or(0) / (1024 * 1024);
+                return (free, total);
+            }
+        }
+    }
+    (0, 0)
+}
+
 /// Auto-detects this computer's name, OS, model, CPU, GPU, RAM, and free/total disk space.
 #[tauri::command]
 fn get_system_specs() -> SystemSpecs {
@@ -1785,26 +1649,13 @@ fn get_system_specs() -> SystemSpecs {
         }
         if let Some(sp) = run_version_cmd("system_profiler", &["SPDisplaysDataType"]) {
             for line in sp.lines() {
-                let t = line.trim();
-                if let Some(val) = t.strip_prefix("Chipset Model:") {
+                if let Some(val) = line.trim().strip_prefix("Chipset Model:") {
                     gpu = val.trim().to_string();
                     break;
                 }
             }
         }
-        if let Some(df) = run_version_cmd("df", &["-k", "/"]) {
-            if let Some(line) = df.lines().nth(1) {
-                let cols: Vec<&str> = line.split_whitespace().collect();
-                if cols.len() >= 4 {
-                    if let Ok(tot_kb) = cols[1].parse::<u64>() {
-                        disk_total_gb = tot_kb / (1024 * 1024);
-                    }
-                    if let Ok(avail_kb) = cols[3].parse::<u64>() {
-                        disk_free_gb = avail_kb / (1024 * 1024);
-                    }
-                }
-            }
-        }
+        (disk_free_gb, disk_total_gb) = parse_root_disk_gb();
     }
 
     #[cfg(target_os = "windows")]
@@ -1850,26 +1701,10 @@ fn get_system_specs() -> SystemSpecs {
                 }
             }
         }
-        if let Some(df) = run_version_cmd("df", &["-k", "/"]) {
-            if let Some(line) = df.lines().nth(1) {
-                let cols: Vec<&str> = line.split_whitespace().collect();
-                if cols.len() >= 4 {
-                    disk_total_gb = cols[1].parse::<u64>().unwrap_or(0) / (1024 * 1024);
-                    disk_free_gb = cols[3].parse::<u64>().unwrap_or(0) / (1024 * 1024);
-                }
-            }
-        }
+        (disk_free_gb, disk_total_gb) = parse_root_disk_gb();
     }
 
-    let device_id = format!(
-        "{}-{}",
-        os_label.to_lowercase(),
-        device_name
-            .to_lowercase()
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-            .collect::<String>()
-    );
+    let device_id = format!("{}-{}", os_label.to_lowercase(), sanitize_id(&device_name));
 
     SystemSpecs {
         device_id,
@@ -1901,10 +1736,42 @@ fn check_for_update(app: tauri::AppHandle) -> Result<UpdateStatus, String> {
         .unwrap_or("")
         .to_string();
     let is_newer = parse_ver_tuple(&tag) > parse_ver_tuple(&current);
+    // Only advertise an update if this release actually contains an installer/bundle for THIS OS.
+    let has_os_asset = rel
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter().any(|a| {
+                let name = a.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                #[cfg(target_os = "macos")]
+                {
+                    name.ends_with(".app.tar.gz")
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    name.ends_with(".exe") || name.ends_with(".msi")
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    name.ends_with(".AppImage")
+                }
+            })
+        })
+        .unwrap_or(false);
+    let ready = is_newer && has_os_asset;
     Ok(UpdateStatus {
-        update_available: is_newer,
-        update_version: if is_newer { tag } else { String::new() },
+        update_available: ready,
+        update_version: if ready { tag } else { String::new() },
         notes,
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn find_release_asset_url(assets: &[serde_json::Value], suffix: &str) -> Option<String> {
+    assets.iter().find_map(|a| {
+        let name = a.get("name")?.as_str()?;
+        let url = a.get("browser_download_url")?.as_str()?;
+        if name.ends_with(suffix) { Some(url.to_string()) } else { None }
     })
 }
 
@@ -1919,20 +1786,7 @@ fn install_update(app: tauri::AppHandle) -> Result<(), String> {
 
     #[cfg(target_os = "macos")]
     {
-        let tar_url = assets
-            .iter()
-            .filter_map(|a| {
-                let name = a.get("name")?.as_str()?;
-                let url = a.get("browser_download_url")?.as_str()?;
-                if name.ends_with(".app.tar.gz") {
-                    Some(url.to_string())
-                } else {
-                    None
-                }
-            })
-            .next();
-
-        if let Some(url) = tar_url {
+        if let Some(url) = find_release_asset_url(assets, ".app.tar.gz") {
             // Locate current .app bundle (or default to /Applications/ForkCraft.app)
             let mut app_bundle = PathBuf::from("/Applications/ForkCraft.app");
             if let Ok(exe) = std::env::current_exe() {
@@ -1958,7 +1812,6 @@ fn install_update(app: tauri::AppHandle) -> Result<(), String> {
             app.exit(0);
             return Ok(());
         }
-        // Fallback: open the latest .dmg directly
         let _ = Command::new("open")
             .arg("https://forkcraft.julesphamilton.com/api/desktop/download/mac")
             .spawn();
@@ -1967,18 +1820,7 @@ fn install_update(app: tauri::AppHandle) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
-        let exe_url = assets
-            .iter()
-            .filter_map(|a| {
-                let name = a.get("name")?.as_str()?;
-                let url = a.get("browser_download_url")?.as_str()?;
-                if name.ends_with(".exe") {
-                    Some(url.to_string())
-                } else {
-                    None
-                }
-            })
-            .next()
+        let exe_url = find_release_asset_url(assets, ".exe")
             .ok_or_else(|| "No Windows .exe found in latest release".to_string())?;
         let tmp = std::env::temp_dir().join("ForkCraft-setup.exe");
         let tmp_str = tmp.to_string_lossy().to_string();
@@ -1999,7 +1841,7 @@ fn install_update(app: tauri::AppHandle) -> Result<(), String> {
         let _ = Command::new("xdg-open")
             .arg("https://forkcraft.julesphamilton.com/api/desktop/download/linux")
             .spawn();
-        let _ = app;
+        let _ = (app, assets);
         return Ok(());
     }
 }
