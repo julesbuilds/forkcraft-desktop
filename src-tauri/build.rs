@@ -12,6 +12,8 @@ fn main() {
                 "pick_and_scan_project_folder",
                 "list_linked_folders",
                 "unlink_project_folder",
+                "scan_folder_files",
+                "write_squad_file",
                 "get_app_version",
                 "check_for_update",
                 "install_update",

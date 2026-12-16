@@ -1,6 +1,6 @@
 {
   "name": "forkcraft-desktop",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "description": "ForkCraft — Lightweight native desktop app for auto-synced local folders, engine version auto-detection, and 1-click GitHub Releases auto-updates.",
   "scripts": {

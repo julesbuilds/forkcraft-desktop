@@ -60,6 +60,14 @@ pub struct UpdateStatus {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SquadLocalFile {
+    pub rel_path: String,
+    pub size_bytes: u64,
+    pub modified_sec: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct WorkspaceMetadata {
     schema: String,
     workspace_path: String,
@@ -404,6 +412,168 @@ fn unlink_project_folder(path: String) -> Result<Vec<LinkedProjectFolder>, Strin
     list.retain(|x| x.path != path);
     save_linked_folders_raw(&list)?;
     Ok(list)
+}
+
+fn collect_squad_files(
+    root: &PathBuf,
+    dir: &PathBuf,
+    depth: u32,
+    out: &mut Vec<SquadLocalFile>,
+) {
+    const MAX_DEPTH: u32 = 3;
+    const MAX_FILES: usize = 200;
+    const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+    const SKIP_DIRS: [&str; 7] = [
+        ".git",
+        "node_modules",
+        ".godot",
+        "target",
+        "deriveddatacache",
+        "binaries",
+        "intermediate",
+    ];
+
+    if depth > MAX_DEPTH || out.len() >= MAX_FILES {
+        return;
+    }
+
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+
+    let mut children: Vec<fs::DirEntry> = entries.flatten().collect();
+    children.sort_by_key(|e| e.file_name());
+
+    for entry in children {
+        if out.len() >= MAX_FILES {
+            break;
+        }
+        let name_lower = entry.file_name().to_string_lossy().to_lowercase();
+        let file_type = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(_) => continue,
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if file_type.is_dir() {
+            if SKIP_DIRS.contains(&name_lower.as_str()) {
+                continue;
+            }
+            if depth < MAX_DEPTH {
+                collect_squad_files(root, &path, depth + 1, out);
+            }
+        } else if file_type.is_file() {
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let size_bytes = meta.len();
+            if size_bytes > MAX_FILE_BYTES {
+                continue;
+            }
+            let rel_path = match path.strip_prefix(root) {
+                Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
+                Err(_) => continue,
+            };
+            let modified_sec = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            out.push(SquadLocalFile {
+                rel_path,
+                size_bytes,
+                modified_sec,
+            });
+        }
+    }
+}
+
+/// Scans up to 3 levels deep inside `folder_path` for Squad Folder Sync metadata (max 200 files, <= 2 MB).
+#[tauri::command]
+fn scan_folder_files(folder_path: String) -> Result<Vec<SquadLocalFile>, String> {
+    let root = PathBuf::from(&folder_path);
+    if !root.is_dir() {
+        return Err(format!("Folder does not exist or is not a directory: {}", folder_path));
+    }
+    let mut files = Vec::new();
+    collect_squad_files(&root, &root, 0, &mut files);
+    Ok(files)
+}
+
+/// Safely and atomically writes a relative file inside `folder_path`, rejecting any path traversal.
+#[tauri::command]
+fn write_squad_file(folder_path: String, rel_path: String, content: String) -> Result<String, String> {
+    let trimmed_rel = rel_path.trim();
+    if trimmed_rel.is_empty() {
+        return Err("Relative path must not be empty".to_string());
+    }
+    if trimmed_rel.starts_with('/') || trimmed_rel.starts_with('\\') {
+        return Err("Relative path must not start with '/' or '\\'".to_string());
+    }
+    if trimmed_rel.contains("..") || trimmed_rel.contains('\0') {
+        return Err("Relative path must not contain '..' or null bytes".to_string());
+    }
+
+    let normalized_rel = trimmed_rel.replace('\\', "/");
+    let mut clean_rel = PathBuf::new();
+    for comp in std::path::Path::new(&normalized_rel).components() {
+        match comp {
+            std::path::Component::Normal(part) => clean_rel.push(part),
+            _ => return Err("Relative path contains disallowed path components".to_string()),
+        }
+    }
+    if clean_rel.as_os_str().is_empty() {
+        return Err("Relative path resolved to empty path".to_string());
+    }
+
+    let base_dir = PathBuf::from(&folder_path);
+    if !base_dir.is_dir() {
+        return Err(format!("Target folder does not exist or is not a directory: {}", folder_path));
+    }
+    let base_canon = fs::canonicalize(&base_dir)
+        .map_err(|e| format!("Failed to resolve target folder: {}", e))?;
+
+    let target_path = base_canon.join(&clean_rel);
+    let parent_dir = target_path
+        .parent()
+        .ok_or_else(|| "Invalid target file path".to_string())?;
+
+    fs::create_dir_all(parent_dir)
+        .map_err(|e| format!("Failed to create parent directories: {}", e))?;
+
+    let parent_canon = fs::canonicalize(parent_dir)
+        .map_err(|e| format!("Failed to resolve parent directory: {}", e))?;
+    if !parent_canon.starts_with(&base_canon) {
+        return Err("Resolved path escapes target folder".to_string());
+    }
+
+    let file_name = target_path
+        .file_name()
+        .ok_or_else(|| "Target path is missing a file name".to_string())?;
+    let final_path = parent_canon.join(file_name);
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_name = format!(".forkcraft-tmp-{}-{}", std::process::id(), stamp);
+    let tmp_path = parent_canon.join(tmp_name);
+
+    fs::write(&tmp_path, content.as_bytes())
+        .map_err(|e| format!("Failed to write temporary file: {}", e))?;
+
+    if let Err(e) = fs::rename(&tmp_path, &final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Failed to finalize atomic write: {}", e));
+    }
+
+    let canonical_written = fs::canonicalize(&final_path).unwrap_or(final_path);
+    Ok(canonical_written.to_string_lossy().to_string())
 }
 
 /// Writes workspace metadata strictly for whoever is currently signed in (zero hardcoded credentials).
@@ -961,6 +1131,8 @@ pub fn run() {
             pick_and_scan_project_folder,
             list_linked_folders,
             unlink_project_folder,
+            scan_folder_files,
+            write_squad_file,
             get_app_version,
             check_for_update,
             install_update
