@@ -4,9 +4,13 @@ fn main() {
             tauri_build::AppManifest::new().commands(&[
                 "ensure_workspace_folder",
                 "open_workspace_folder",
+                "open_folder_path",
                 "sync_user_context",
                 "detect_installed_engines",
                 "get_system_specs",
+                "pick_and_scan_project_folder",
+                "list_linked_folders",
+                "unlink_project_folder",
                 "get_app_version",
                 "check_for_update",
                 "install_update",

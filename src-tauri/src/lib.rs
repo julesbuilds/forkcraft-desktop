@@ -11,6 +11,22 @@ pub struct DetectedEngine {
     pub path: String,
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkedProjectFolder {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub engine_id: String,
+    pub engine_label: String,
+    pub engine_version: String,
+    pub file_count: u64,
+    pub size_mb: f64,
+    pub has_git: bool,
+    pub exists: bool,
+    pub linked_at: String,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemSpecs {
@@ -126,6 +142,259 @@ fn open_workspace_folder() -> Result<(), String> {
     #[cfg(target_os = "linux")]
     Command::new("xdg-open").arg(&dir).spawn().map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Opens any linked local folder in Finder (macOS), Explorer (Windows), or xdg-open (Linux).
+#[tauri::command]
+fn open_folder_path(path: String) -> Result<(), String> {
+    let p = PathBuf::from(&path);
+    if !p.exists() {
+        return Err(format!("Folder no longer exists: {}", path));
+    }
+    #[cfg(target_os = "macos")]
+    Command::new("open").arg(&p).spawn().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "windows")]
+    Command::new("explorer").arg(&p).spawn().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "linux")]
+    Command::new("xdg-open").arg(&p).spawn().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn linked_folders_file() -> Result<PathBuf, String> {
+    let dir = workspace_dir()?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.join("linked-projects.json"))
+}
+
+fn load_linked_folders_raw() -> Vec<LinkedProjectFolder> {
+    let path = match linked_folders_file() {
+        Ok(p) => p,
+        Err(_) => return Vec::new(),
+    };
+    let text = match fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(_) => return Vec::new(),
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+fn save_linked_folders_raw(list: &[LinkedProjectFolder]) -> Result<(), String> {
+    let path = linked_folders_file()?;
+    let json = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
+    fs::write(&path, json).map_err(|e| e.to_string())
+}
+
+fn scan_folder_stats(dir: &PathBuf, depth: u32, files: &mut u64, bytes: &mut u64) {
+    if depth > 6 || *files > 25000 {
+        return;
+    }
+    let skip = [
+        ".git",
+        "node_modules",
+        ".godot",
+        "intermediate",
+        "deriveddatacache",
+        "saved",
+        "binaries",
+        "library",
+        "temp",
+        "target",
+        ".vs",
+    ];
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if skip.contains(&name.as_str()) {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_dir() {
+                    scan_folder_stats(&entry.path(), depth + 1, files, bytes);
+                } else {
+                    *files += 1;
+                    *bytes += meta.len();
+                }
+            }
+        }
+    }
+}
+
+fn inspect_project_folder(folder: &PathBuf) -> LinkedProjectFolder {
+    let name = folder
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Untitled Project".to_string());
+    let path_str = folder.to_string_lossy().to_string();
+    let has_git = folder.join(".git").exists();
+
+    let mut engine_id = "html5".to_string();
+    let mut engine_label = "HTML5 / WebGL".to_string();
+    let mut engine_version = String::new();
+
+    // 1. Godot (project.godot)
+    if let Ok(txt) = fs::read_to_string(folder.join("project.godot")) {
+        engine_id = "godot".to_string();
+        engine_label = "Godot Engine".to_string();
+        for line in txt.lines() {
+            if line.contains("config/features") {
+                let ver = extract_semver(line);
+                if !ver.is_empty() {
+                    engine_version = ver;
+                    break;
+                }
+            }
+        }
+    } else if let Ok(entries) = fs::read_dir(folder) {
+        // 2. Unreal (*.uproject) or Blender (*.blend) or Recoil (modinfo.lua) or Bevy (Cargo.toml)
+        let mut found_ue = false;
+        let mut found_blend = false;
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if fname.ends_with(".uproject") {
+                engine_id = "unreal".to_string();
+                engine_label = "Unreal Engine".to_string();
+                if let Ok(txt) = fs::read_to_string(entry.path()) {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
+                        if let Some(ev) = val.get("EngineAssociation").and_then(|v| v.as_str()) {
+                            engine_version = ev.to_string();
+                        }
+                    }
+                }
+                found_ue = true;
+                break;
+            }
+            if fname.ends_with(".blend") {
+                found_blend = true;
+            }
+        }
+        if !found_ue {
+            if folder.join("ProjectSettings").join("ProjectVersion.txt").exists() {
+                engine_id = "unity".to_string();
+                engine_label = "Unity".to_string();
+                if let Ok(txt) = fs::read_to_string(folder.join("ProjectSettings").join("ProjectVersion.txt")) {
+                    if let Some(line) = txt.lines().next() {
+                        engine_version = line.replace("m_EditorVersion:", "").trim().to_string();
+                    }
+                }
+            } else if folder.join("modinfo.lua").exists() {
+                engine_id = "recoil".to_string();
+                engine_label = "Recoil Engine (BAR)".to_string();
+            } else if folder.join("Cargo.toml").exists() {
+                engine_id = "bevy".to_string();
+                engine_label = "Bevy (Rust)".to_string();
+            } else if folder.join("main.lua").exists() {
+                engine_id = "love2d".to_string();
+                engine_label = "LÖVE (Love2D)".to_string();
+            } else if found_blend {
+                engine_id = "blender".to_string();
+                engine_label = "Blender 3D Project".to_string();
+            }
+        }
+    }
+
+    let mut file_count: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    scan_folder_stats(folder, 0, &mut file_count, &mut total_bytes);
+    let size_mb = ((total_bytes as f64) / (1024.0 * 1024.0) * 10.0).round() / 10.0;
+
+    let id = format!(
+        "proj-{}",
+        name.to_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect::<String>()
+    );
+
+    LinkedProjectFolder {
+        id,
+        name,
+        path: path_str,
+        engine_id,
+        engine_label,
+        engine_version,
+        file_count,
+        size_mb,
+        has_git,
+        exists: true,
+        linked_at: format!("{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)),
+    }
+}
+
+/// Opens the native OS folder picker, scans the chosen game project folder, and links it locally.
+#[tauri::command]
+fn pick_and_scan_project_folder() -> Result<Option<LinkedProjectFolder>, String> {
+    let chosen: Option<String>;
+
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("osascript")
+            .args([
+                "-e",
+                "POSIX path of (choose folder with prompt \"Select a Game Project Folder to Link with ForkCraft\")",
+            ])
+            .output()
+            .map_err(|e| format!("Failed to open Finder picker: {}", e))?;
+        if !out.status.success() {
+            return Ok(None); // User cancelled
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().trim_end_matches('/').to_string();
+        chosen = if s.is_empty() { None } else { Some(s) };
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let out = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.FolderBrowserDialog; $f.Description = 'Select a Game Project Folder to Link with ForkCraft'; if ($f.ShowDialog() -eq 'OK') { Write-Output $f.SelectedPath }",
+            ])
+            .output()
+            .map_err(|e| format!("Failed to open Windows folder picker: {}", e))?;
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        chosen = if s.is_empty() { None } else { Some(s) };
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let out = Command::new("zenity")
+            .args(["--file-selection", "--directory", "--title=Select Game Project Folder"])
+            .output()
+            .map_err(|e| format!("Failed to open Linux folder picker: {}", e))?;
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        chosen = if s.is_empty() { None } else { Some(s) };
+    }
+
+    let folder_path = match chosen {
+        Some(p) => PathBuf::from(p),
+        None => return Ok(None),
+    };
+
+    let item = inspect_project_folder(&folder_path);
+    let mut list = load_linked_folders_raw();
+    list.retain(|x| x.path != item.path);
+    list.insert(0, item.clone());
+    save_linked_folders_raw(&list)?;
+    Ok(Some(item))
+}
+
+/// Lists all linked local project folders on this computer and checks that each still exists.
+#[tauri::command]
+fn list_linked_folders() -> Vec<LinkedProjectFolder> {
+    let mut list = load_linked_folders_raw();
+    for item in &mut list {
+        item.exists = PathBuf::from(&item.path).exists();
+    }
+    list
+}
+
+/// Unlinks a local project folder from ForkCraft (never deletes any files on disk!).
+#[tauri::command]
+fn unlink_project_folder(path: String) -> Result<Vec<LinkedProjectFolder>, String> {
+    let mut list = load_linked_folders_raw();
+    list.retain(|x| x.path != path);
+    save_linked_folders_raw(&list)?;
+    Ok(list)
 }
 
 /// Writes workspace metadata strictly for whoever is currently signed in (zero hardcoded credentials).
@@ -629,9 +898,13 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             ensure_workspace_folder,
             open_workspace_folder,
+            open_folder_path,
             sync_user_context,
             detect_installed_engines,
             get_system_specs,
+            pick_and_scan_project_folder,
+            list_linked_folders,
+            unlink_project_folder,
             get_app_version,
             check_for_update,
             install_update
