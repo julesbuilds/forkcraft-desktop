@@ -204,6 +204,150 @@ fn open_folder_path(path: String) -> Result<(), String> {
     Ok(())
 }
 
+fn find_godot_binary() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        for direct in [
+            "/Applications/Godot.app/Contents/MacOS/Godot",
+            "/Applications/Godot_mono.app/Contents/MacOS/Godot",
+        ] {
+            if Path::new(direct).is_file() {
+                return Some(direct.to_string());
+            }
+        }
+
+        let mut app_dirs = vec![PathBuf::from("/Applications")];
+        if let Some(home) = dirs::home_dir() {
+            app_dirs.push(home.join("Applications"));
+        }
+        for app_dir in app_dirs {
+            if let Ok(entries) = fs::read_dir(&app_dir) {
+                let mut apps: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        let name = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_lowercase())
+                            .unwrap_or_default();
+                        name.starts_with("godot") && name.ends_with(".app")
+                    })
+                    .collect();
+                apps.sort();
+                for app in apps {
+                    let macos_dir = app.join("Contents").join("MacOS");
+                    if let Ok(bins) = fs::read_dir(&macos_dir) {
+                        let mut bin_paths: Vec<PathBuf> = bins
+                            .flatten()
+                            .map(|e| e.path())
+                            .filter(|p| {
+                                p.is_file()
+                                    && p.file_name()
+                                        .map(|n| n.to_string_lossy().to_lowercase().starts_with("godot"))
+                                        .unwrap_or(false)
+                            })
+                            .collect();
+                        bin_paths.sort();
+                        if let Some(bin) = bin_paths.first() {
+                            return Some(bin.to_string_lossy().to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        for cli_path in ["/opt/homebrew/bin/godot", "/usr/local/bin/godot"] {
+            if Path::new(cli_path).is_file() {
+                return Some(cli_path.to_string());
+            }
+        }
+        for bin in ["godot4", "godot"] {
+            if run_version_cmd(bin, &["--version"]).is_some() {
+                return Some(bin.to_string());
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        for bin in ["godot4.exe", "godot.exe"] {
+            if run_version_cmd(bin, &["--version"]).is_some() {
+                return Some(bin.to_string());
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        for bin in ["godot4", "godot"] {
+            if run_version_cmd(bin, &["--version"]).is_some() {
+                return Some(bin.to_string());
+            }
+        }
+        None
+    }
+}
+
+fn resolve_godot_project_dir(project_path: &str) -> Result<PathBuf, String> {
+    let trimmed = project_path.trim();
+    if trimmed.is_empty() {
+        return Err("Project path must not be empty".to_string());
+    }
+    let base = PathBuf::from(trimmed);
+    if !base.exists() {
+        return Err(format!("Project folder does not exist: {}", project_path));
+    }
+    if base.is_file() {
+        if base.file_name().and_then(|n| n.to_str()) == Some("project.godot") {
+            if let Some(parent) = base.parent() {
+                return Ok(parent.to_path_buf());
+            }
+        }
+        return Err(format!("Expected a folder or project.godot file: {}", project_path));
+    }
+    if base.join("project.godot").is_file() {
+        return Ok(base);
+    }
+    for sub in ["game", "Tower/game", "scorpionfarmer", "Development"] {
+        let candidate = base.join(sub);
+        if candidate.join("project.godot").is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "No project.godot found in {} or common subfolders",
+        project_path
+    ))
+}
+
+/// Launches a local Godot game directly in Play mode or Editor mode.
+#[tauri::command]
+fn launch_godot_game(project_path: String, editor_mode: bool) -> Result<String, String> {
+    let resolved_dir = resolve_godot_project_dir(&project_path)?;
+    let godot_bin = find_godot_binary()
+        .ok_or_else(|| "Godot Engine not found — install Godot 4 from godotengine.org".to_string())?;
+
+    let mut cmd = Command::new(&godot_bin);
+    cmd.arg("--path").arg(&resolved_dir);
+    if editor_mode {
+        cmd.arg("-e");
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    cmd.spawn()
+        .map_err(|e| format!("Failed to launch Godot ({}): {}", godot_bin, e))?;
+
+    Ok(format!(
+        "Launched {} ({})",
+        resolved_dir.display(),
+        if editor_mode { "Editor" } else { "Play" }
+    ))
+}
+
 fn linked_folders_file() -> Result<PathBuf, String> {
     let dir = workspace_dir()?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -1855,6 +1999,7 @@ pub fn run() {
             ensure_workspace_folder,
             open_workspace_folder,
             open_folder_path,
+            launch_godot_game,
             sync_user_context,
             detect_installed_engines,
             detect_tailscale,

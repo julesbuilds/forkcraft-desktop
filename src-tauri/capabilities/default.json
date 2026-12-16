@@ -17,6 +17,7 @@
     "allow-ensure-workspace-folder",
     "allow-open-workspace-folder",
     "allow-open-folder-path",
+    "allow-launch-godot-game",
     "allow-sync-user-context",
     "allow-detect-installed-engines",
     "allow-detect-tailscale",
