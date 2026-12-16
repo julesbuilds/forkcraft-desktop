@@ -149,67 +149,151 @@ fn sync_user_context(
     Ok(())
 }
 
-/// Auto-detects installed game engines and their exact versions on macOS, Windows, and Linux.
+/// Auto-detects REAL installed game engine applications (never fooled by old game project folders!).
 #[tauri::command]
 fn detect_installed_engines() -> Vec<DetectedEngine> {
-    let mut found = Vec::new();
+    let mut found: Vec<DetectedEngine> = Vec::new();
+    let home = dirs::home_dir().unwrap_or_default();
 
-    // 1. Godot
-    let godot_candidates = [
-        "/Applications/Godot.app/Contents/MacOS/Godot",
-        "/Applications/Godot_mono.app/Contents/MacOS/Godot",
-        "godot",
-        "godot4",
-    ];
-    for bin in godot_candidates {
-        if let Some(out) = run_version_cmd(bin, &["--version"]) {
-            found.push(DetectedEngine {
-                id: "godot".to_string(),
-                version: extract_semver(&out),
-                path: bin.to_string(),
-            });
-            break;
+    // Helper: collect all .app bundles in /Applications and ~/Applications whose name matches a keyword
+    #[cfg(target_os = "macos")]
+    let find_mac_apps = |keyword: &str| -> Vec<PathBuf> {
+        let mut apps = Vec::new();
+        for dir in [PathBuf::from("/Applications"), home.join("Applications")] {
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().to_lowercase();
+                    if name.ends_with(".app") && name.contains(keyword) {
+                        apps.push(entry.path());
+                    }
+                }
+            }
+        }
+        apps
+    };
+
+    // 1. Godot (supports multiple installed Godot versions side-by-side, e.g. 4.4 and 4.6!)
+    let mut godot_versions: Vec<String> = Vec::new();
+    let mut godot_path = String::new();
+    #[cfg(target_os = "macos")]
+    {
+        for app in find_mac_apps("godot") {
+            let macos_dir = app.join("Contents").join("MacOS");
+            if let Ok(bins) = fs::read_dir(&macos_dir) {
+                for bin in bins.flatten() {
+                    let p = bin.path();
+                    if let Some(out) = run_version_cmd(&p.to_string_lossy(), &["--version"]) {
+                        let ver = extract_semver(&out);
+                        if !ver.is_empty() && !godot_versions.contains(&ver) {
+                            godot_versions.push(ver);
+                            if godot_path.is_empty() {
+                                godot_path = app.to_string_lossy().to_string();
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
         }
     }
-
-    // 2. Blender
-    let blender_candidates = [
-        "/Applications/Blender.app/Contents/MacOS/Blender",
-        "C:\\Program Files\\Blender Foundation\\Blender 4.3\\blender.exe",
-        "C:\\Program Files\\Blender Foundation\\Blender 4.2\\blender.exe",
-        "blender",
-    ];
-    for bin in blender_candidates {
-        if let Some(out) = run_version_cmd(bin, &["--version"]) {
-            let first_line = out.lines().next().unwrap_or("");
-            found.push(DetectedEngine {
-                id: "blender".to_string(),
-                version: extract_semver(first_line),
-                path: bin.to_string(),
-            });
-            break;
+    if godot_versions.is_empty() {
+        for bin in ["godot", "godot4"] {
+            if let Some(out) = run_version_cmd(bin, &["--version"]) {
+                let ver = extract_semver(&out);
+                godot_versions.push(ver);
+                godot_path = bin.to_string();
+                break;
+            }
         }
     }
+    if !godot_versions.is_empty() {
+        godot_versions.sort();
+        found.push(DetectedEngine {
+            id: "godot".to_string(),
+            version: godot_versions.join(", "),
+            path: godot_path,
+        });
+    }
 
-    // 3. Unreal Engine
-    let ue_roots = [
+    // 2. Blender (scans all Blender*.app installs + PATH)
+    let mut blender_versions: Vec<String> = Vec::new();
+    let mut blender_path = String::new();
+    #[cfg(target_os = "macos")]
+    {
+        for app in find_mac_apps("blender") {
+            let bin = app.join("Contents").join("MacOS").join("Blender");
+            if let Some(out) = run_version_cmd(&bin.to_string_lossy(), &["--version"]) {
+                let ver = extract_semver(out.lines().next().unwrap_or(""));
+                if !ver.is_empty() && !blender_versions.contains(&ver) {
+                    blender_versions.push(ver);
+                    if blender_path.is_empty() {
+                        blender_path = app.to_string_lossy().to_string();
+                    }
+                }
+            }
+        }
+    }
+    if blender_versions.is_empty() {
+        for bin in [
+            "C:\\Program Files\\Blender Foundation\\Blender 4.3\\blender.exe",
+            "C:\\Program Files\\Blender Foundation\\Blender 4.2\\blender.exe",
+            "blender",
+        ] {
+            if let Some(out) = run_version_cmd(bin, &["--version"]) {
+                let ver = extract_semver(out.lines().next().unwrap_or(""));
+                blender_versions.push(ver);
+                blender_path = bin.to_string();
+                break;
+            }
+        }
+    }
+    if !blender_versions.is_empty() {
+        blender_versions.sort();
+        found.push(DetectedEngine {
+            id: "blender".to_string(),
+            version: blender_versions.join(", "),
+            path: blender_path,
+        });
+    }
+
+    // 3. Unreal Engine (checks Epic Games folders on main drive, user dir, and external volumes!)
+    let mut ue_versions: Vec<String> = Vec::new();
+    let mut ue_path = String::new();
+    let mut ue_roots = vec![
         PathBuf::from("/Users/Shared/Epic Games"),
+        PathBuf::from("/Applications/Epic Games"),
+        home.join("Epic Games"),
         PathBuf::from("C:\\Program Files\\Epic Games"),
     ];
-    'ue: for root in ue_roots {
+    #[cfg(target_os = "macos")]
+    if let Ok(vols) = fs::read_dir("/Volumes") {
+        for v in vols.flatten() {
+            ue_roots.push(v.path().join("Epic Games"));
+        }
+    }
+    for root in ue_roots {
         if let Ok(entries) = fs::read_dir(&root) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
                 if let Some(ver) = name.strip_prefix("UE_") {
-                    found.push(DetectedEngine {
-                        id: "unreal".to_string(),
-                        version: ver.to_string(),
-                        path: entry.path().to_string_lossy().to_string(),
-                    });
-                    break 'ue;
+                    let v = ver.to_string();
+                    if !ue_versions.contains(&v) {
+                        ue_versions.push(v);
+                        if ue_path.is_empty() {
+                            ue_path = entry.path().to_string_lossy().to_string();
+                        }
+                    }
                 }
             }
         }
+    }
+    if !ue_versions.is_empty() {
+        ue_versions.sort();
+        found.push(DetectedEngine {
+            id: "unreal".to_string(),
+            version: ue_versions.join(", "),
+            path: ue_path,
+        });
     }
 
     // 4. Unity
@@ -221,12 +305,7 @@ fn detect_installed_engines() -> Vec<DetectedEngine> {
         if let Ok(entries) = fs::read_dir(&root) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if name
-                    .chars()
-                    .next()
-                    .map(|c| c.is_ascii_digit())
-                    .unwrap_or(false)
-                {
+                if name.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
                     found.push(DetectedEngine {
                         id: "unity".to_string(),
                         version: name,
@@ -241,10 +320,7 @@ fn detect_installed_engines() -> Vec<DetectedEngine> {
     // 5. Recoil Engine / Beyond All Reason
     let bar_paths = [
         PathBuf::from("/Applications/Beyond All Reason.app"),
-        dirs::home_dir()
-            .unwrap_or_default()
-            .join("Applications")
-            .join("Beyond All Reason.app"),
+        home.join("Applications").join("Beyond All Reason.app"),
         PathBuf::from("C:\\Program Files\\Beyond-All-Reason"),
     ];
     for p in bar_paths {
